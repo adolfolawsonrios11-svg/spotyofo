@@ -1,6 +1,6 @@
-import { createPlayer } from "./player.js?v=20261127a";
-import { createUI } from "./ui.js?v=20261127a";
-import { bindThemeToggle } from "./theme.js?v=20261127a";
+import { createPlayer } from "./player.js?v=20261201a";
+import { createUI } from "./ui.js?v=20261201a";
+import { bindThemeToggle } from "./theme.js?v=20261201a";
 
 const player = createPlayer();
 const ui = createUI(player);

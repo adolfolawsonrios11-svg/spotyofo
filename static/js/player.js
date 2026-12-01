@@ -1,4 +1,4 @@
-import { api } from "./api.js?v=20261127a";
+import { api } from "./api.js?v=20261201a";
 
 export const EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 export const EQ_LABELS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
@@ -20,6 +20,20 @@ export const EQ_PRESETS = {
 
 const PREFS_KEY = "spotyofo-player";
 const AUDIO_KEY = "spotyofo-audio";
+// Continuar donde quedó: un estado por dispositivo y por cuenta («spotyofo-resume:<id de cuenta>»).
+const RESUME_PREFIX = "spotyofo-resume:";
+const RESUME_VERSION = 1;
+const RESUME_MAX_AGE = 30 * 24 * 3600 * 1000; // pasado este tiempo el estado se ignora
+const RESUME_SAVE_MS = 4000; // mientras suena, se guarda cada ~4 s
+const RESUME_BEFORE = 10; // de la cola solo se guarda una ventana alrededor de la pista actual
+const RESUME_AFTER = 90;
+const RESUME_TRACK_FIELDS = [
+  "id", "title", "artist", "artist_id", "album", "album_id", "duration_ms", "audio_url", "cover_url", "liked",
+  "song_key", "source", "genre", "bpm", "musical_key", "lite_url", "lite_size", "lite_codec", "original_size", "mine", "can_delete",
+];
+const RESUME_AUDIO_RE = /^\/(static\/audio\/[^?#]+|api\/equipo\/audio\?path=[^#]+)$/;
+const RESUME_LITE_RE = /^\/static\/audio\/lite\/[^?#]+$/;
+const RESUME_COVER_RE = /^\/(static|api)\/[^#]+$/;
 // Teléfonos y tabletas: la salida directa del elemento <audio> es lo único que los sistemas
 // mantienen sonando con la pantalla apagada. El motor «Completo» (Web Audio) queda opcional.
 const UA = typeof navigator === "object" ? navigator.userAgent || "" : "";
@@ -206,6 +220,11 @@ export function createPlayer() {
   const recentIds = []; // ids de catálogo que sonaron, el más reciente al final
   let relatedTimer = 0;
   let relatedSeq = 0;
+  // Continuar donde quedó (ver la sección «continuar donde quedó»).
+  let resumeUser = null; // id de la cuenta; sin él no se guarda ni se restaura nada
+  let resumeTimer = 0;
+  let lastResumeSave = 0;
+  let restoring = null; // { deck, track, pos, ... } mientras se carga la pista restaurada
   // Radio en vivo: elemento propio, nativo (sin Web Audio: los streams de terceros no traen CORS
   // y conectados al grafo sonarían en silencio). Sin cola, sin saltos, sin crossfade.
   const RADIO_START_TIMEOUT = 20000;
@@ -264,6 +283,7 @@ export function createPlayer() {
 
   function emit(name, detail) {
     (listeners.get(name) || []).forEach((fn) => fn(detail));
+    if (name === "state") scheduleResumeSave();
   }
 
   function on(name, fn) {
@@ -301,6 +321,7 @@ export function createPlayer() {
     });
     el.addEventListener("pause", () => {
       if (deck !== activeDeck() || deck.unlocking) return;
+      saveResume();
       // Pausa que no pedimos nosotros: si la página está oculta, congelada o cambiando de estado,
       // queda «en espera» (se retoma al volver); si fue una interrupción (llamada, audio focus) o con
       // la página visible, se respeta. Los errores, el final de pista y los cambios internos no cuentan.
@@ -338,6 +359,7 @@ export function createPlayer() {
       emit("time", { current: el.currentTime, duration: el.duration || 0 });
       noteProgress(el);
       const now = Date.now();
+      if (now - lastResumeSave >= RESUME_SAVE_MS) saveResume();
       if (now - lastPosition > 1000) {
         lastPosition = now;
         updatePosition();
@@ -353,7 +375,12 @@ export function createPlayer() {
     el.addEventListener("ended", () => {
       if (deck === activeDeck() && deck.loadedUrl) onEnded();
     });
+    el.addEventListener("seeked", () => {
+      if (deck === activeDeck()) saveResume();
+    });
     el.addEventListener("error", () => {
+      // La pista restaurada la atiende restoreSession(): si falla, se descarta sin avisos.
+      if (restoring && restoring.deck === deck) return;
       if (deck === activeDeck() && deck.loadedUrl && el.error && !deck.unlocking) recover("error");
     });
     return deck;
@@ -1111,6 +1138,7 @@ export function createPlayer() {
   function playIndex(index, options = {}) {
     if (!state.queue.length) return Promise.resolve();
     if (radio) stopRadio();
+    cancelRestore();
     const token = ++playToken;
     clearRelatedRetry();
     finishFade();
@@ -1433,6 +1461,7 @@ export function createPlayer() {
       return Promise.resolve();
     }
     // Detiene las canciones (sin perder la cola) y pasa al modo radio.
+    cancelRestore();
     playToken += 1;
     finishFade();
     rec.want = false;
@@ -1489,6 +1518,310 @@ export function createPlayer() {
     if (track) syncMediaSession(track);
     updatePlaybackState();
     emit("state", snapshot());
+  }
+
+  // ---------- continuar donde quedó ----------
+  // Se guarda en este dispositivo, por cuenta: pista, segundo, una ventana de la cola, índice, aleatorio y
+  // repetir (o la emisora, si era radio en vivo, sin posición). Se escribe cada ~4 s mientras suena, al pausar,
+  // al mover la barra, al cambiar de pista o de cola, y al ocultar o cerrar la página. Al abrir se restaura
+  // SIEMPRE en pausa. Si la pista ya no existe o no hay permiso, se descarta sin avisos.
+
+  function resumeKey(uid = resumeUser) {
+    return `${RESUME_PREFIX}${uid}`;
+  }
+
+  function dropResume() {
+    if (!resumeUser) return;
+    try {
+      localStorage.removeItem(resumeKey());
+    } catch {
+      /* almacenamiento bloqueado */
+    }
+  }
+
+  function savableTrack(track) {
+    return Boolean(track && track.source !== "local" && typeof track.audio_url === "string" && RESUME_AUDIO_RE.test(track.audio_url));
+  }
+
+  function pickTrack(track) {
+    const out = {};
+    RESUME_TRACK_FIELDS.forEach((key) => {
+      const value = track[key];
+      if (typeof value === "string") out[key] = value.slice(0, 400);
+      else if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) out[key] = value;
+    });
+    return out;
+  }
+
+  // Valida una pista leída del almacenamiento: solo rutas propias del sitio y campos conocidos.
+  function cleanTrack(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const track = pickTrack(raw);
+    if ((typeof track.id !== "number" && typeof track.id !== "string") || track.id === "") return null;
+    if (typeof track.title !== "string" || !savableTrack(track)) return null;
+    if (typeof track.artist !== "string") track.artist = "";
+    if (typeof track.album !== "string") track.album = "";
+    if (typeof track.cover_url !== "string" || !RESUME_COVER_RE.test(track.cover_url)) track.cover_url = "/static/icons/icon-192.png";
+    if (track.lite_url !== undefined && !RESUME_LITE_RE.test(String(track.lite_url))) delete track.lite_url;
+    return track;
+  }
+
+  function pickStation(station) {
+    const out = {};
+    ["stationuuid", "name", "url", "favicon", "country", "region_label", "codec"].forEach((key) => {
+      if (typeof station[key] === "string") out[key] = station[key].slice(0, 400);
+    });
+    if (typeof station.bitrate === "number" && Number.isFinite(station.bitrate)) out.bitrate = station.bitrate;
+    out.tags = Array.isArray(station.tags) ? station.tags.filter((tag) => typeof tag === "string").slice(0, 6).map((tag) => tag.slice(0, 40)) : [];
+    return out;
+  }
+
+  function cleanStation(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const station = pickStation(raw);
+    if (!station.stationuuid || !station.name || !/^https:\/\//i.test(station.url || "")) return null;
+    if (station.favicon && !/^https:\/\//i.test(station.favicon)) delete station.favicon;
+    return station;
+  }
+
+  function saveResume() {
+    if (!resumeUser || restoring || rec.recovering) return;
+    lastResumeSave = Date.now();
+    try {
+      let data = null;
+      if (radio) {
+        const station = radio.station;
+        if (!station || !/^https:\/\//i.test(station.url || "")) return;
+        data = { v: RESUME_VERSION, uid: resumeUser, at: Date.now(), kind: "radio", station: pickStation(station) };
+      } else {
+        const track = current();
+        if (!track) return; // nada que guardar todavía: no se pisa lo que ya había
+        if (!savableTrack(track)) {
+          dropResume(); // p. ej. un archivo local del navegador: no se puede reabrir después
+          return;
+        }
+        const from = Math.max(0, state.index - RESUME_BEFORE);
+        const to = Math.min(state.queue.length, state.index + RESUME_AFTER + 1);
+        const queue = [];
+        let index = 0;
+        for (let i = from; i < to; i += 1) {
+          if (i !== state.index && !savableTrack(state.queue[i])) continue;
+          if (i === state.index) index = queue.length;
+          queue.push(pickTrack(state.queue[i]));
+        }
+        const el = activeDeck().el;
+        const pos = Number.isFinite(el.currentTime) ? Math.max(0, el.currentTime) : 0;
+        const dur = Number.isFinite(el.duration) ? el.duration : 0;
+        data = {
+          v: RESUME_VERSION,
+          uid: resumeUser,
+          at: Date.now(),
+          kind: "track",
+          pos: Math.floor(pos * 10) / 10, // hacia abajo: el segundo que se ve no sube al recargar
+          dur: Math.round(dur * 10) / 10,
+          index,
+          total: state.queue.length,
+          offset: from,
+          shuffle: state.shuffle,
+          repeat: state.repeat,
+          queue,
+        };
+      }
+      localStorage.setItem(resumeKey(), JSON.stringify(data));
+    } catch {
+      /* almacenamiento lleno o bloqueado */
+    }
+  }
+
+  function scheduleResumeSave() {
+    if (!resumeUser || resumeTimer) return;
+    resumeTimer = setTimeout(() => {
+      resumeTimer = 0;
+      saveResume();
+    }, 400);
+  }
+
+  // Lee y valida el estado guardado de esta cuenta. Lo dañado, ajeno o viejo se borra y devuelve null.
+  function readResume() {
+    if (!resumeUser) return null;
+    let raw = null;
+    try {
+      raw = JSON.parse(localStorage.getItem(resumeKey()) || "null");
+    } catch {
+      dropResume(); // JSON dañado
+      return null;
+    }
+    if (!raw) return null;
+    const age = Date.now() - Number(raw.at);
+    if (typeof raw !== "object" || raw.v !== RESUME_VERSION || String(raw.uid) !== resumeUser || !(age >= -3600000 && age <= RESUME_MAX_AGE)) {
+      dropResume();
+      return null;
+    }
+    if (raw.kind === "radio") {
+      const station = cleanStation(raw.station);
+      if (!station) {
+        dropResume();
+        return null;
+      }
+      return { kind: "radio", station };
+    }
+    if (raw.kind !== "track" || !Array.isArray(raw.queue) || !Number.isInteger(raw.index)) {
+      dropResume();
+      return null;
+    }
+    const queue = [];
+    let index = -1;
+    raw.queue.slice(0, RESUME_BEFORE + RESUME_AFTER + 1).forEach((item, i) => {
+      const track = cleanTrack(item);
+      if (!track) return;
+      if (i === raw.index) index = queue.length;
+      queue.push(track);
+    });
+    if (index < 0) {
+      dropResume();
+      return null;
+    }
+    const dur = Number(raw.dur) > 0 ? Number(raw.dur) : Number(queue[index].duration_ms) > 0 ? queue[index].duration_ms / 1000 : 0;
+    let pos = Number(raw.pos);
+    if (!Number.isFinite(pos) || pos < 1 || (dur && pos >= dur - 2)) pos = 0; // casi al final: vuelve a empezar
+    return {
+      kind: "track",
+      queue,
+      index,
+      pos,
+      dur,
+      shuffle: raw.shuffle === true,
+      repeat: ["off", "all", "one"].includes(raw.repeat) ? raw.repeat : "off",
+    };
+  }
+
+  function cancelRestore() {
+    if (!restoring) return;
+    restoring.cleanup();
+    restoring = null;
+  }
+
+  function discardRestored(probe, code) {
+    if (current() !== probe.track) return;
+    state.queue = [];
+    state.index = -1;
+    state.orderBefore = null;
+    invalidateNext();
+    probe.deck.loadedUrl = "";
+    probe.deck.track = null;
+    try {
+      probe.deck.el.removeAttribute("src");
+      probe.deck.el.load();
+    } catch {
+      /* nada que limpiar */
+    }
+    if ("mediaSession" in navigator) {
+      try {
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.playbackState = "none";
+      } catch {
+        /* sin soporte */
+      }
+    }
+    if (code === 4) dropResume(); // 404, 403 o formato que ya no sirve: la pista no se puede abrir
+    emit("state", snapshot());
+    emit("time", { current: 0, duration: 0 });
+  }
+
+  // Restaura la última pista (o emisora) de esta cuenta, en pausa y en el mismo segundo.
+  function restoreSession() {
+    if (!resumeUser || restoring || radio || current() || state.playing || rec.want) return false;
+    const saved = readResume();
+    if (!saved) return false;
+    if (saved.kind === "radio") {
+      radio = { station: saved.station, status: "paused", playing: false, want: false, held: false, token: ++radioToken, retried: false, pausedAt: Date.now(), clicked: false };
+      syncRadioSession(saved.station);
+      updatePlaybackState();
+      emit("state", snapshot());
+      return true;
+    }
+    state.queue = saved.queue;
+    state.index = saved.index;
+    state.orderBefore = null;
+    state.shuffle = saved.shuffle;
+    state.repeat = saved.repeat;
+    invalidateNext();
+    playToken += 1;
+    const deck = activeDeck();
+    const el = deck.el;
+    const track = current();
+    loadInto(deck, track);
+    el.preload = "metadata"; // solo lo necesario para mostrar y saltar; el resto llega al tocar reproducir
+    const pos = saved.pos;
+    if (pos > 0) {
+      try {
+        el.currentTime = pos; // antes de los metadatos queda como punto de inicio
+      } catch {
+        /* aún sin datos */
+      }
+    }
+    rec.lastTime = pos;
+    const probe = {
+      deck,
+      track,
+      timer: 0,
+      cleanup() {
+        el.removeEventListener("loadedmetadata", onMeta);
+        el.removeEventListener("error", onError);
+        clearTimeout(probe.timer);
+      },
+    };
+    function onMeta() {
+      if (restoring !== probe) return;
+      probe.cleanup();
+      restoring = null;
+      try {
+        if (pos > 0 && el.paused && el.currentTime < 1 && Number.isFinite(el.duration)) el.currentTime = Math.min(pos, Math.max(0, el.duration - 1));
+      } catch {
+        /* sin datos */
+      }
+      updatePosition();
+      emit("time", { current: el.currentTime, duration: el.duration || 0 });
+    }
+    function onError() {
+      if (restoring !== probe) return;
+      const code = el.error ? el.error.code : 0;
+      probe.cleanup();
+      restoring = null;
+      // Sin red no se descarta: si la pista está en las descargas se abrirá al tocar reproducir.
+      if (typeof navigator === "object" && navigator.onLine === false) return;
+      discardRestored(probe, code);
+    }
+    probe.timer = setTimeout(() => {
+      if (restoring !== probe) return;
+      probe.cleanup();
+      restoring = null;
+    }, 20000);
+    el.addEventListener("loadedmetadata", onMeta);
+    el.addEventListener("error", onError);
+    restoring = probe;
+    syncMediaSession(track);
+    updatePlaybackState();
+    emit("state", snapshot());
+    emit("time", { current: pos, duration: saved.dur });
+    return true;
+  }
+
+  function setResumeUser(id) {
+    const next = id === null || id === undefined || id === "" ? null : String(id);
+    if (next === resumeUser) return;
+    if (resumeTimer) clearTimeout(resumeTimer);
+    resumeTimer = 0;
+    resumeUser = next;
+  }
+
+  // Al cerrar sesión: se borra el estado de la cuenta y se deja de guardar.
+  function clearResume() {
+    if (resumeTimer) clearTimeout(resumeTimer);
+    resumeTimer = 0;
+    cancelRestore();
+    dropResume();
+    resumeUser = null;
   }
 
   // ---------- API pública ----------
@@ -1556,6 +1889,7 @@ export function createPlayer() {
       return;
     }
     if (!current()) return;
+    cancelRestore();
     const deck = activeDeck();
     ensureGraph();
     resumeContext();
@@ -2169,6 +2503,14 @@ export function createPlayer() {
     }
   });
 
+  // Guardar el punto donde va la música al ocultar o cerrar la página (también al pasar a segundo plano).
+  window.addEventListener("pagehide", saveResume);
+  window.addEventListener("beforeunload", saveResume);
+  document.addEventListener("freeze", saveResume);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) saveResume();
+  });
+
   loadPrefs();
   if (engine === "native" && cfg.sinkId) {
     decks.forEach((deck) => {
@@ -2184,6 +2526,9 @@ export function createPlayer() {
   return {
     on,
     current: () => (radio ? null : current()),
+    setResumeUser,
+    restoreSession,
+    clearResume,
     resume,
     // ¿Hay música sonando o en espera? (para no llevar al login a mitad de una canción)
     isActive: () => Boolean(radio ? radio.want || radio.playing : rec.want || state.playing || rec.held),

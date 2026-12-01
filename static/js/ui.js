@@ -1,7 +1,7 @@
-import { api, onSessionExpired, setCsrf } from "./api.js?v=20261127a";
-import { EQ_FREQS, EQ_LABELS, EQ_PRESETS } from "./player.js?v=20261127a";
-import { createRadio } from "./radio.js?v=20261127a";
-import { canPickDirectory, grantDirectory, listDirectory, pickDirectory, rememberFiles, rootStatus, setLikedMany } from "./localdisk.js?v=20261127a";
+import { api, onSessionExpired, setCsrf } from "./api.js?v=20261201a";
+import { EQ_FREQS, EQ_LABELS, EQ_PRESETS } from "./player.js?v=20261201a";
+import { createRadio } from "./radio.js?v=20261201a";
+import { canPickDirectory, grantDirectory, listDirectory, pickDirectory, rememberFiles, rootStatus, setLikedMany } from "./localdisk.js?v=20261201a";
 import {
   clearAll as clearOfflineDownloads,
   dataSaverOn,
@@ -12,7 +12,7 @@ import {
   removeDownload,
   setDataSaver,
   storageSummary,
-} from "./offline.js?v=20261127a";
+} from "./offline.js?v=20261201a";
 
 const known = new Map();
 const UPLOAD_EXT = [".mp3", ".m4a", ".mp4", ".aac", ".flac", ".ogg", ".oga", ".opus", ".wav"];
@@ -1715,6 +1715,7 @@ export function createUI(player) {
       await api.me().then((data) => setCsrf(data.csrf)).then(() => api.logout()).catch(() => {});
     }
     await clearSiteCaches();
+    player.clearResume();
     try {
       localStorage.removeItem("spotyofo-uid");
     } catch {
@@ -3938,13 +3939,30 @@ export function createUI(player) {
     });
     loadMe()
       .then(() => {
+        // Continuar donde quedó: recupera la última pista (o radio) de esta cuenta, siempre en pausa.
+        player.setResumeUser(me.user.id);
+        player.restoreSession();
         if (!location.hash) location.hash = "#/";
         else route();
         pruneOffline();
       })
       .catch((error) => {
         if (error.status === 401) location.assign(error.data?.needs === "setup" ? "/setup" : "/login");
-        else view.innerHTML = `<p class="empty">${esc(error.message)}</p>`;
+        else {
+          // Sin conexión al abrir: igual se muestra la última pista (en pausa); si es una descarga, suena sin red.
+          if (!error.status) {
+            try {
+              const last = localStorage.getItem("spotyofo-uid");
+              if (last) {
+                player.setResumeUser(last);
+                player.restoreSession();
+              }
+            } catch {
+              /* almacenamiento bloqueado */
+            }
+          }
+          view.innerHTML = `<p class="empty">${esc(error.message)}</p>`;
+        }
       });
   }
 
