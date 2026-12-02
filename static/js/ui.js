@@ -1,7 +1,8 @@
-import { api, onSessionExpired, setCsrf } from "./api.js?v=20261201a";
-import { EQ_FREQS, EQ_LABELS, EQ_PRESETS } from "./player.js?v=20261201a";
-import { createRadio } from "./radio.js?v=20261201a";
-import { canPickDirectory, grantDirectory, listDirectory, pickDirectory, rememberFiles, rootStatus, setLikedMany } from "./localdisk.js?v=20261201a";
+import { api, onSessionExpired, setCsrf } from "./api.js?v=20261201b";
+import { EQ_FREQS, EQ_LABELS, EQ_PRESETS } from "./player.js?v=20261201b";
+import { createRadio } from "./radio.js?v=20261201b";
+import { createAbout } from "./about.js?v=20261201b";
+import { canPickDirectory, grantDirectory, listDirectory, pickDirectory, rememberFiles, rootStatus, setLikedMany } from "./localdisk.js?v=20261201b";
 import {
   clearAll as clearOfflineDownloads,
   dataSaverOn,
@@ -12,7 +13,7 @@ import {
   removeDownload,
   setDataSaver,
   storageSummary,
-} from "./offline.js?v=20261201a";
+} from "./offline.js?v=20261201b";
 
 const known = new Map();
 const UPLOAD_EXT = [".mp3", ".m4a", ".mp4", ".aac", ".flac", ".ogg", ".oga", ".opus", ".wav"];
@@ -86,6 +87,7 @@ export function createUI(player) {
   const desktopQuery = window.matchMedia("(min-width: 1101px)");
   const phoneQuery = window.matchMedia("(max-width: 700px)");
   const radioView = createRadio({ player, view, esc, showToast, isDemo });
+  const about = createAbout({ api, view, esc, showToast, openModal, closeModal, go, isAdmin, isDemo, paintNew: paintNewSuggestions });
 
   function esc(value) {
     return String(value ?? "").replace(/[&<>"']/g, (char) => ({
@@ -1581,10 +1583,25 @@ export function createUI(player) {
       el.hidden = !n;
     }
     const dot = document.getElementById("user-dot");
-    if (dot) dot.hidden = !n || !isAdmin();
+    if (dot) dot.hidden = !(n + Number(me?.suggestions_new || 0)) || !isAdmin();
     const navAdmin = document.querySelector(".nav-link[data-nav='admin']");
     if (navAdmin) navAdmin.setAttribute("aria-label", n ? `Cuentas, ${n} ${n === 1 ? "solicitud pendiente" : "solicitudes pendientes"}` : "Cuentas");
     userBtn?.setAttribute("aria-label", `Tu cuenta: ${me?.user?.display_name || ""}${n && isAdmin() ? `. ${n} ${n === 1 ? "solicitud pendiente" : "solicitudes pendientes"}` : ""}`);
+  }
+
+  // Contador de sugerencias nuevas (solo administrador): insignia del menú y punto del botón de cuenta.
+  function paintNewSuggestions(count) {
+    const n = Number(count) || 0;
+    if (me) me.suggestions_new = n;
+    const badge = document.getElementById("user-suggestions-count");
+    if (badge) {
+      badge.textContent = n ? String(n > 99 ? "99+" : n) : "";
+      badge.hidden = !n;
+    }
+    const link = document.getElementById("user-suggestions");
+    if (link) link.setAttribute("aria-label", n ? `Sugerencias, ${n} ${n === 1 ? "nueva" : "nuevas"}` : "Sugerencias");
+    const dot = document.getElementById("user-dot");
+    if (dot) dot.hidden = !((me?.pending || 0) + n) || !isAdmin();
   }
 
   function paintMe() {
@@ -1608,6 +1625,7 @@ export function createUI(player) {
     const demoNote = document.getElementById("user-demo-note");
     if (demoNote) demoNote.hidden = !isDemo();
     paintPending(me.pending || 0);
+    paintNewSuggestions(me.suggestions_new || 0);
   }
 
   // Descargas sin internet de canciones que alguien eliminó: se quitan de este dispositivo al abrir la app (con red).
@@ -1647,6 +1665,7 @@ export function createUI(player) {
         api.me().then((data) => {
           setCsrf(data.csrf);
           paintPending(data.pending || 0);
+          paintNewSuggestions(data.suggestions_new || 0);
         }).catch(() => {});
       }, 60000);
     }
@@ -1951,6 +1970,11 @@ export function createUI(player) {
     if (name === "s" && arg) return show(() => renderShare(arg)).then(() => paintSide().catch(() => {}));
     if (name === "uploads") return show(renderUploads);
     if (name === "admin") return isAdmin() ? show(renderAdmin) : show(renderHome);
+    if (name === "about") return show(about.renderAbout).then(about.afterAbout);
+    if (name === "suggestions") {
+      if (!isAdmin()) return show(renderHome);
+      return show(() => (arg ? about.renderDetail(decodeURIComponent(arg)) : about.renderInbox()));
+    }
     if (name === "equipo") {
       const rel = parts().slice(1).map(decodeURIComponent).join("/");
       if (isAdmin()) return show(() => renderEquipo(rel));
@@ -3904,6 +3928,7 @@ export function createUI(player) {
     player.on("state", (snap) => {
       if (snap.playing) clearSticky("blocked");
     });
+    about.bind();
     userBtn.addEventListener("click", () => (userMenu.hidden ? openUserMenu() : closeUserMenu(true)));
     userMenu.addEventListener("keydown", onUserMenuKey);
     const installed = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;

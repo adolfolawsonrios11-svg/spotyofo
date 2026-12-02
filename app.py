@@ -30,6 +30,7 @@ import localfiles
 import playlistedit
 import radio
 import sharing
+import suggestions
 import trackedit
 import uploads
 from config import CANONICAL_HOST, CANONICAL_SCHEME, HOST, LEGACY_HOSTS, LEGACY_REDIRECT, PORT, TRUST_PROXY
@@ -674,6 +675,7 @@ def me():
     }
     if is_admin():
         data["pending"] = accounts.pending_count(get_db())
+        data["suggestions_new"] = suggestions.new_count(get_db())
     return jsonify(data)
 
 
@@ -716,6 +718,93 @@ def admin_delete_user(user_id):
     remove_playlist_covers(covers)
     log.info("Admin %s borró al usuario %s", g.user["username"], user_id)
     return jsonify(ok=True, pending=accounts.pending_count(db))
+
+
+# ---------- Acerca de y sugerencias ----------
+
+def suggestion_error(exc):
+    extra = {"field": exc.field} if exc.field else {}
+    return fail(exc.message, exc.code, **extra)
+
+
+@app.post("/api/suggestions")
+def create_suggestion():
+    """Cualquier cuenta menos la demo (para evitar spam). Valida en el servidor y limita a 5 por hora por cuenta."""
+    if is_demo():
+        return fail("La cuenta demo no puede enviar sugerencias. Crea tu cuenta para escribirnos.", 403, demo=True)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return fail("Petición no válida.")
+    key = ("suggestion", uid())
+    if accounts.limiter.count(key, suggestions.WINDOW) >= suggestions.PER_WINDOW:
+        return fail(f"Ya enviaste {suggestions.PER_WINDOW} mensajes en la última hora. Intenta de nuevo más tarde.", 429)
+    try:
+        row = suggestions.create(
+            get_db(), g.user, body.get("category"), body.get("subject"), body.get("message"),
+            app_version=APP_VERSION, user_agent=request.headers.get("User-Agent", ""),
+        )
+    except suggestions.SuggestionError as exc:
+        return suggestion_error(exc)
+    accounts.limiter.hit(key, suggestions.WINDOW)  # solo cuentan los mensajes guardados
+    log.info("Sugerencia %s (%s) de %s", row["id"], row["category"], g.user["username"])
+    return jsonify(item=suggestions.public_row(row), remaining=max(0, suggestions.PER_WINDOW - accounts.limiter.count(key, suggestions.WINDOW))), 201
+
+
+@app.get("/api/suggestions/mine")
+def my_suggestions():
+    """Solo las propias y sin la nota interna del administrador."""
+    if is_demo():
+        return jsonify(items=[], demo=True)
+    return jsonify(items=suggestions.mine(get_db(), uid()), demo=False)
+
+
+@app.get("/api/admin/suggestions")
+@require_admin
+def admin_suggestions():
+    try:
+        data = suggestions.admin_list(
+            get_db(), request.args.get("status", ""), request.args.get("category", ""),
+            request.args.get("q", ""), request.args.get("page", 1),
+        )
+    except suggestions.SuggestionError as exc:
+        return suggestion_error(exc)
+    return jsonify(**data, counts=suggestions.counts(get_db()), new=suggestions.new_count(get_db()))
+
+
+@app.get("/api/admin/suggestions/<int:suggestion_id>")
+@require_admin
+def admin_suggestion(suggestion_id):
+    try:
+        return jsonify(item=suggestions.admin_get(get_db(), suggestion_id))
+    except suggestions.SuggestionError as exc:
+        return suggestion_error(exc)
+
+
+@app.patch("/api/admin/suggestions/<int:suggestion_id>")
+@require_admin
+def admin_suggestion_update(suggestion_id):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return fail("Petición no válida.")
+    db = get_db()
+    try:
+        item = suggestions.admin_update(db, uid(), suggestion_id, body)
+    except suggestions.SuggestionError as exc:
+        return suggestion_error(exc)
+    log.info("Admin %s actualizó la sugerencia %s (%s)", g.user["username"], suggestion_id, ", ".join(sorted(body)))
+    return jsonify(item=item, new=suggestions.new_count(db))
+
+
+@app.delete("/api/admin/suggestions/<int:suggestion_id>")
+@require_admin
+def admin_suggestion_delete(suggestion_id):
+    db = get_db()
+    try:
+        suggestions.admin_delete(db, suggestion_id)
+    except suggestions.SuggestionError as exc:
+        return suggestion_error(exc)
+    log.info("Admin %s borró la sugerencia %s", g.user["username"], suggestion_id)
+    return jsonify(ok=True, new=suggestions.new_count(db))
 
 
 # ---------- catálogo y datos por usuario ----------

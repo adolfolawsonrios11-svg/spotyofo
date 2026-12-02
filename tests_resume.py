@@ -85,7 +85,7 @@ check("ui.js sin red al abrir igual muestra la última pista", 'localStorage.get
 check("ui.js borra el estado al cerrar sesión", "player.clearResume();" in ui[ui.find("async function logout"):][:900])
 check("sin scripts inline en index.html (CSP script-src 'self')", not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", index), re.findall(r"<script[^>]*>", index)[:3])
 check("sin eval ni new Function en el código nuevo", "eval(" not in section and "new Function" not in section)
-check("versión de módulos 20261201a en main.js, player.js y ui.js", all("20261201a" in text for text in (main, player, ui)) and "20261127a" not in main + player + ui)
+check("versión de módulos 20261201b en main.js, player.js y ui.js", all("20261201b" in text for text in (main, player, ui)) and "20261127a" not in main + player + ui)
 check("el estado viejo del reproductor (spotyofo-player) sigue igual", 'const PREFS_KEY = "spotyofo-player"' in player and "savePrefs()" in player)
 
 # ---- app viva (solo lectura) ----
@@ -104,13 +104,13 @@ if BASE:
         except urllib.error.HTTPError as e:
             return e.code, dict(e.headers), e.read()
 
-    st, h, body = get("/static/js/player.js?v=20261201a")
+    st, h, body = get("/static/js/player.js?v=20261201b")
     text = body.decode("utf-8", "replace")
     check("GET player.js 200 con la sección nueva", st == 200 and "spotyofo-resume:" in text and "restoreSession" in text, st)
-    st, h, body = get("/static/js/ui.js?v=20261201a")
+    st, h, body = get("/static/js/ui.js?v=20261201b")
     check("GET ui.js 200 con la restauración", st == 200 and b"player.restoreSession()" in body, st)
     st, h, body = get("/static/js/main.js")
-    check("GET main.js importa la versión nueva", st == 200 and b"?v=20261201a" in body, st)
+    check("GET main.js importa la versión nueva", st == 200 and b"?v=20261201b" in body, st)
     st, h, body = get("/login")
     csp = h.get("Content-Security-Policy") or h.get("content-security-policy") or ""
     check("CSP script-src 'self' sin unsafe-inline", "script-src 'self'" in csp and "unsafe-inline" not in csp.split("script-src")[1].split(";")[0], csp)

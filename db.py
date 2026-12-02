@@ -179,6 +179,29 @@ CREATE TABLE IF NOT EXISTS shares (
   CONSTRAINT fk_shares_to FOREIGN KEY (to_user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- Acerca de y sugerencias: mensajes de los usuarios para el administrador. Las horas van en UTC (la app las muestra en hora
+-- de Chile). Si se borra la cuenta, el mensaje se conserva (user_id queda NULL y username guarda quién fue).
+CREATE TABLE IF NOT EXISTS suggestions (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT NULL DEFAULT NULL,
+  username VARCHAR(32) NOT NULL,
+  display_name VARCHAR(60) NOT NULL DEFAULT '',
+  category ENUM('sugerencia','error','cancion','otro') NOT NULL DEFAULT 'sugerencia',
+  subject VARCHAR(120) NOT NULL DEFAULT '',
+  message TEXT NOT NULL,
+  status ENUM('nueva','leida','en_curso','resuelta','descartada') NOT NULL DEFAULT 'nueva',
+  admin_note VARCHAR(1000) NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL,
+  status_changed_at DATETIME NULL DEFAULT NULL,
+  status_changed_by INT NULL DEFAULT NULL,
+  app_version VARCHAR(32) NOT NULL DEFAULT '',
+  user_agent VARCHAR(255) NOT NULL DEFAULT '',
+  KEY idx_suggestions_status (status, created_at),
+  KEY idx_suggestions_user (user_id, created_at),
+  KEY idx_suggestions_category (category),
+  CONSTRAINT fk_suggestions_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS app_meta (
   meta_key VARCHAR(64) NOT NULL PRIMARY KEY,
   meta_value VARCHAR(255) NOT NULL,
